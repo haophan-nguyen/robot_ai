@@ -79,3 +79,20 @@ if(AI_ROBOT_ENABLE_AUDIO_CAPTURE)
         set_tests_properties(audio_capture PROPERTIES TIMEOUT 30)
     endif()
 endif()
+
+if(TEST_AUDIO_CAPTURE)
+    find_package(ALSA REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SNDFILE REQUIRED IMPORTED_TARGET sndfile)
+
+    add_executable(test_playback_wav
+        software/src/my_test/audio/playback/main.cpp
+    )
+    set_target_properties(test_playback_wav PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED YES
+        CXX_EXTENSIONS NO
+    )
+    target_link_libraries(test_playback_wav PRIVATE ALSA::ALSA PkgConfig::SNDFILE)
+endif()
+
