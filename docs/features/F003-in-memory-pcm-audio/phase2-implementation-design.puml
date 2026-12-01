@@ -1,0 +1,61 @@
+@startuml
+title F003 in-memory PCM loopback
+
+actor Caller
+participant "ai_robot_loopback_pcm\nmain" as CLI
+participant "Memory PCM API\npcm_audio.cpp" as PCM
+participant "Shared ALSA helpers\npcm_device.cpp" as Device
+participant "ALSA PCM endpoint" as ALSA
+
+Caller -> CLI : --capture-device <pcm> --playback-device <pcm>
+alt Invalid CLI arguments
+    CLI --> Caller : usage, exit 2
+else Valid arguments
+    CLI -> PCM : capture_pcm(capture_device)
+    PCM -> PCM : validate name and allocate 240,000 mono PCM16 samples
+    PCM -> Device : open_pcm(capture, 48 kHz mono)
+    Device -> ALSA : open blocking, configure, query period
+    loop Until capture reaches 240,000 frames
+        PCM -> Device : read_frames(destination in owned sample vector)
+        Device -> ALSA : snd_pcm_readi(up to period or remaining)
+        ALSA --> Device : actual frame count
+        Device --> PCM : advance destination by frames read
+    end
+    PCM -> Device : stop_capture, then close_pcm
+    Device -> ALSA : drop capture and close handle
+    break Any capture stage fails
+        note over PCM, Device : Release storage and any scoped handle
+        PCM --> CLI : diagnostic and empty optional
+        CLI --> Caller : stderr, exit 1
+    end
+    PCM --> CLI : PcmCaptureResult with complete owned AudioBuffer
+
+    CLI -> PCM : play_pcm(const AudioBuffer&, playback_device)
+    PCM -> PCM : validate name, format and frame alignment
+    PCM -> Device : open_pcm(playback, buffer format)
+    Device -> ALSA : open blocking, configure, query period
+    opt Incomplete final period
+        PCM -> PCM : copy tail into one zero-padded scratch period
+    end
+    loop play_buffer sends each full period and optional tail
+        PCM -> Device : write_frames(read-only sample pointer)
+        Device -> ALSA : snd_pcm_writei, continue any positive short write
+    end
+    PCM -> Device : drain_playback, then close_pcm
+    Device -> ALSA : drain queued playback and close handle
+    alt Playback stage fails
+        note over PCM, Device : Drop on transfer or drain failure\nScoped handle closes if still owned
+        PCM --> CLI : stage diagnostic
+        CLI --> Caller : stderr, exit 1
+    else Playback completes
+        PCM --> CLI : success
+        CLI --> Caller : exit 0
+    end
+end
+
+note over Device, ALSA
+  F001 uses these helpers after WAV validation and decoding.
+  F002 uses these helpers while writing a staged WAV.
+  The WAV adapters own libsndfile and file policy.
+end note
+@enduml

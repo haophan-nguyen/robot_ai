@@ -1,16 +1,17 @@
 #include "wav_capture.hpp"
 
-#include <alsa/asoundlib.h>
+#include "pcm_device.hpp"
+
 #include <sndfile.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <memory>
 #include <new>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -20,19 +21,16 @@
 namespace ai_robot::audio {
 namespace {
 
-using PcmHandle = std::unique_ptr<snd_pcm_t, decltype(&snd_pcm_close)>;
 using WavHandle = std::unique_ptr<SNDFILE, decltype(&sf_close)>;
 
-constexpr int sample_rate = 48'000;
-constexpr int channels = 1;
-constexpr snd_pcm_uframes_t total_frames = 5 * sample_rate;
-constexpr unsigned int pcm_latency_us = 500'000;
+using pcm_detail::capture_format;
+using pcm_detail::capture_frames;
 
-static_assert(std::numeric_limits<short>::digits == 15, "Capture requires 16-bit short samples");
+static_assert(std::is_same_v<short, std::int16_t>, "WAV I/O requires PCM16 samples of type short");
 
 CaptureResult failure(const char* stage, const std::string& subject, const std::string& reason)
 {
-    return {std::string(stage) + " '" + subject + "': " + reason};
+    return {pcm_detail::diagnostic(stage, subject, reason)};
 }
 
 CaptureResult file_failure(const char* stage, const std::filesystem::path& path, int error)
@@ -90,24 +88,22 @@ CaptureResult transfer_frames(snd_pcm_t* pcm, SNDFILE* wav, const std::string& d
                               const std::filesystem::path& path, snd_pcm_uframes_t period_frames)
 {
     std::vector<short> samples;
-    const auto chunk_frames = std::min(period_frames, total_frames);
+    const auto chunk_frames = std::min(period_frames, capture_frames);
     try {
         samples.resize(chunk_frames);
     } catch (const std::bad_alloc&) {
         return failure("allocate PCM chunk", device, "insufficient memory");
     }
 
-    snd_pcm_uframes_t remaining = total_frames;
+    snd_pcm_uframes_t remaining = capture_frames;
     while (remaining > 0) {
         const auto requested = std::min(remaining, chunk_frames);
-        const auto captured = snd_pcm_readi(pcm, samples.data(), requested);
-        if (captured < 0) {
-            return failure("read PCM", device, snd_strerror(static_cast<int>(captured)));
-        }
-        if (captured == 0) {
-            return failure("read PCM", device, "read made no progress");
+        auto result = pcm_detail::read_frames(pcm, device, samples.data(), requested);
+        if (!result.diagnostic.empty()) {
+            return {std::move(result.diagnostic)};
         }
 
+        const auto captured = static_cast<sf_count_t>(result.frames);
         const auto written = sf_writef_short(wav, samples.data(), captured);
         if (sf_error(wav) != SF_ERR_NO_ERROR) {
             return failure("write WAV", path.native(), sf_strerror(wav));
@@ -115,7 +111,7 @@ CaptureResult transfer_frames(snd_pcm_t* pcm, SNDFILE* wav, const std::string& d
         if (written != captured) {
             return failure("write WAV", path.native(), "short frame write");
         }
-        remaining -= static_cast<snd_pcm_uframes_t>(captured);
+        remaining -= result.frames;
     }
     return {};
 }
@@ -134,8 +130,9 @@ CaptureResult verify_finalized_wav(int fd, const std::filesystem::path& path)
     if ((info.format & SF_FORMAT_TYPEMASK) != SF_FORMAT_WAV ||
         (info.format & SF_FORMAT_SUBMASK) != SF_FORMAT_PCM_16 ||
         (info.format & SF_FORMAT_ENDMASK) == SF_ENDIAN_BIG ||
-        info.channels != channels || info.samplerate != sample_rate ||
-        info.frames != static_cast<sf_count_t>(total_frames)) {
+        info.channels != capture_format.channels ||
+        info.samplerate != static_cast<int>(capture_format.sample_rate_hz) ||
+        info.frames != static_cast<sf_count_t>(capture_frames)) {
         return failure("verify WAV", path.native(), "finalized WAV format or frame count is incorrect");
     }
     return {};
@@ -166,46 +163,29 @@ CaptureResult record_wav_file(const std::filesystem::path& path, const std::stri
     }
 
     SF_INFO info{};
-    info.samplerate = sample_rate;
-    info.channels = channels;
+    info.samplerate = static_cast<int>(capture_format.sample_rate_hz);
+    info.channels = capture_format.channels;
     info.format = SF_FORMAT_WAV | SF_FORMAT_PCM_16 | SF_ENDIAN_LITTLE;
     WavHandle wav(sf_open_fd(staged.fd(), SFM_WRITE, &info, SF_FALSE), &sf_close);
     if (!wav) {
         return failure("open WAV writer", path.native(), sf_strerror(nullptr));
     }
 
-    snd_pcm_t* handle = nullptr;
-    int status = snd_pcm_open(&handle, pcm_device.c_str(), SND_PCM_STREAM_CAPTURE, 0);
-    if (status < 0) {
-        return failure("open PCM", pcm_device, snd_strerror(status));
+    pcm_detail::PcmStream pcm;
+    if (auto error = pcm_detail::open_pcm(pcm, pcm_device, SND_PCM_STREAM_CAPTURE, capture_format);
+        !error.empty()) {
+        return {std::move(error)};
     }
-    PcmHandle pcm(handle, &snd_pcm_close);
-    status = snd_pcm_set_params(pcm.get(), SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED,
-                                channels, sample_rate, 0, pcm_latency_us);
-    if (status < 0) {
-        return failure("configure PCM", pcm_device, snd_strerror(status));
-    }
-
-    snd_pcm_uframes_t buffer_frames = 0;
-    snd_pcm_uframes_t period_frames = 0;
-    status = snd_pcm_get_params(pcm.get(), &buffer_frames, &period_frames);
-    if (status < 0) {
-        return failure("read PCM parameters", pcm_device, snd_strerror(status));
-    }
-    if (period_frames == 0) {
-        return failure("read PCM parameters", pcm_device, "negotiated period is zero");
-    }
-
-    if (auto result = transfer_frames(pcm.get(), wav.get(), pcm_device, path, period_frames); !result) {
+    if (auto result = transfer_frames(pcm.handle.get(), wav.get(), pcm_device, path, pcm.period_frames);
+        !result) {
         return result;
     }
-    status = snd_pcm_drop(pcm.get());
-    if (status < 0) {
-        return failure("stop PCM", pcm_device, snd_strerror(status));
+    if (auto error = pcm_detail::stop_capture(pcm.handle.get(), pcm_device); !error.empty()) {
+        return {std::move(error)};
     }
-    pcm.reset();
+    pcm.handle.reset();
 
-    status = sf_close(wav.release());
+    const int status = sf_close(wav.release());
     if (status != SF_ERR_NO_ERROR) {
         return failure("finalize WAV", path.native(), sf_error_number(status));
     }
