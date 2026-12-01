@@ -4,8 +4,9 @@ Personal embedded engineering project: an AI-enabled robot with smart audio and 
 
 > Status: Planning. Product vision, features, hardware, and architecture are not finalized.
 
-M0 provides a local C++17 build foundation. Audio, AI, Motion, and Orchestrator
-remain unimplemented; product planning continues in the existing documents.
+M0 provides a local C++17 build foundation. The opt-in ALSA tools support WAV
+playback, WAV capture and the verified F003 in-memory PCM loopback. AudioManager,
+AI, Motion and Orchestrator remain planned. [F003 status](docs/features/F003-in-memory-pcm-audio/overview.md)
 
 ## Project goals
 
@@ -53,9 +54,9 @@ The single `ai_robot_smoke` test runs the executable and requires a successful
 exit within five seconds. The executable prints `AI Robot: M0 foundation ready.`
 No test framework or external library is needed. Keep generated files in an out-of-source build directory.
 
-Future subsystem code belongs in the empty `software/src/audio/`, `ai/`,
-`motion/`, and `orchestrator/` directories. M0 adds no subsystem interfaces or
-manager classes. For Raspberry Pi builds, see the
+The audio code lives in `software/src/audio/`. Repository paths for future
+subsystems are `software/src/ai/`, `software/src/motion/`, and
+`software/src/orchestrator/`. For Raspberry Pi builds, see the
 [ARM cross-compilation guide](docs/project/arm-cross-compilation.md) for toolchain
 setup, ELF inspection, and deployment dry runs.
 
@@ -85,7 +86,7 @@ ai-robot/
 ├── software/
 │   └── src/
 │       ├── main.cpp         # Minimal executable entry point
-│       ├── audio/           # Future Audio subsystem
+│       ├── audio/           # ALSA PCM and WAV tools
 │       ├── ai/              # Future AI subsystem
 │       ├── motion/          # Future Motion subsystem
 │       └── orchestrator/    # Future integration, when needed
